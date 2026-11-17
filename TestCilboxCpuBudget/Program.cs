@@ -101,7 +101,8 @@ namespace TestCilboxCpuBudget
             return box;
         }
 
-        internal static CilboxMethod Method(TestCilbox.CilboxTester box, string name, byte[] body)
+        internal static CilboxMethod Method(TestCilbox.CilboxTester box, string name, byte[] body,
+            SerializedExceptionHandler[]? handlers = null)
         {
             var method = new CilboxMethod();
             method.Load(new CilboxClass { box = box, className = "CpuBudgetRegression" },
@@ -109,21 +110,21 @@ namespace TestCilboxCpuBudget
                     methodName = name, body = body, maxStack = 8, isVoid = true,
                     isStatic = true, isCtor = false, fullSignature = "Void " + name + "()",
                     locals = Array.Empty<SerializedField>(), parameters = Array.Empty<SerializedField>(),
-                    exceptionHandlers = Array.Empty<SerializedExceptionHandler>()
+                    exceptionHandlers = handlers ?? Array.Empty<SerializedExceptionHandler>()
                 });
             return method;
         }
 
+        private static CilMetadataTokenInfo HostToken(string name) =>
+            new CilMetadataTokenInfo(MetaTokenType.mtMethod) {
+                isValid = true, isNative = true, nativeMethod = typeof(BudgetHost).GetMethod(name)!,
+                nativeParameterTypes = Array.Empty<Type>(), nativeIsVoid = true,
+                Name = name, declaringTypeName = typeof(BudgetHost).FullName
+            };
+
         internal static CilboxMethod HostMethod(TestCilbox.CilboxTester box, string hostMethod, int nops = 0)
         {
-            box.metadatas = new [] {
-                new CilMetadataTokenInfo(MetaTokenType.mtMethod) {
-                    isValid = true, isNative = true,
-                    nativeMethod = typeof(BudgetHost).GetMethod(hostMethod)!,
-                    nativeParameterTypes = Array.Empty<Type>(), nativeIsVoid = true,
-                    Name = hostMethod, declaringTypeName = typeof(BudgetHost).FullName
-                }
-            };
+            box.metadatas = new[] { HostToken(hostMethod) };
             byte[] body = new byte[6 + nops];
             body[0] = 0x28;
             body[^1] = 0x2a;
@@ -183,32 +184,17 @@ namespace TestCilboxCpuBudget
             }
         }
 
-        private static CilMetadataTokenInfo HostToken(string name) =>
-            new CilMetadataTokenInfo(MetaTokenType.mtMethod) {
-                isValid = true, isNative = true, nativeMethod = typeof(BudgetHost).GetMethod(name)!,
-                nativeParameterTypes = Array.Empty<Type>(), nativeIsVoid = true,
-                Name = name, declaringTypeName = typeof(BudgetHost).FullName
-            };
-
         private static CilboxMethod CatchingHostMethod(TestCilbox.CilboxTester box, string host)
         {
             box.metadatas = new[] { HostToken(host), HostToken(nameof(BudgetHost.MarkCaught)) };
             byte[] body = { 0x28, 0, 0, 0, 0, 0xde, 8, 0x26, 0x28, 1, 0, 0, 0, 0xde, 0, 0x2a };
-            var method = new CilboxMethod();
-            method.Load(new CilboxClass { box = box, className = "CpuBudgetCatchRegression" },
-                new SerializedMethod {
-                    methodName = "CatchHost", body = body, maxStack = 8, isVoid = true,
-                    isStatic = true, isCtor = false, fullSignature = "Void CatchHost()",
-                    locals = Array.Empty<SerializedField>(), parameters = Array.Empty<SerializedField>(),
-                    exceptionHandlers = new[] { new SerializedExceptionHandler {
-                        flags = 0, tryOffset = 0, tryLength = 7, handlerOffset = 7, handlerLength = 8,
-                        hasCatchType = true, catchType = new SerializedTypeDescriptor {
-                            assemblyName = typeof(Exception).Assembly.GetName().Name,
-                            typeName = typeof(Exception).FullName
-                        }
-                    }}
-                });
-            return method;
+            return Method(box, "CatchHost", body, new[] { new SerializedExceptionHandler {
+                flags = 0, tryOffset = 0, tryLength = 7, handlerOffset = 7, handlerLength = 8,
+                hasCatchType = true, catchType = new SerializedTypeDescriptor {
+                    assemblyName = typeof(Exception).Assembly.GetName().Name,
+                    typeName = typeof(Exception).FullName
+                }
+            }});
         }
 
         private static (TestCilbox.CilboxTester Parent, TestCilbox.CilboxTester Child,
@@ -476,81 +462,58 @@ namespace TestCilboxCpuBudget
             return body;
         }
 
-        private static object Benchmark(string name, bool arithmetic)
+        private static List<object> MeasureBatches(Action workload, Func<long, long, object> sample)
         {
-            var box = NewBox(2_000_000);
-            CilboxMethod method = Method(box, name, Workload(arithmetic));
             var samples = new List<object>();
             for (int batch = -3; batch < 9; ++batch)
             {
                 long wall0 = Stopwatch.GetTimestamp();
                 long cpu0 = CpuMeasurement.ReadNanoseconds();
-                for (int call = 0; call < BatchCalls; ++call)
-                    method.Interpret(null, Array.Empty<object>());
+                workload();
                 long cpu1 = CpuMeasurement.ReadNanoseconds();
                 long wall1 = Stopwatch.GetTimestamp();
-                Require(!box.disabled, "Generous-budget benchmark unexpectedly disabled the box.");
-                if (batch >= 0) samples.Add(new { cpu_ms = (cpu1 - cpu0) / 1e6,
-                    wall_ms = (wall1 - wall0) * 1000.0 / Stopwatch.Frequency,
-                    instructions = (WorkInstructions + 1) * BatchCalls });
+                if (batch >= 0) samples.Add(sample(cpu1 - cpu0, wall1 - wall0));
             }
-            return new { name, warmup_batches = 3, measured_batches = 9,
-                instructions_per_call = WorkInstructions + 1, calls_per_batch = BatchCalls,
-                budget_us = 2_000_000, samples };
+            return samples;
         }
 
-        private static object BenchmarkShortReturns()
+        private static object Benchmark(string name, byte[] body, int calls)
         {
-            const int calls = 10_000;
             var box = NewBox(2_000_000);
-            CilboxMethod method = Method(box, "ShortReturn", new byte[] { 0x2a });
-            var samples = new List<object>();
-            for (int batch = -3; batch < 9; ++batch)
-            {
-                long wall0 = Stopwatch.GetTimestamp();
-                long cpu0 = CpuMeasurement.ReadNanoseconds();
+            CilboxMethod method = Method(box, name, body);
+            var samples = MeasureBatches(() => {
                 for (int call = 0; call < calls; ++call)
                     method.Interpret(null, Array.Empty<object>());
-                long cpu1 = CpuMeasurement.ReadNanoseconds();
-                long wall1 = Stopwatch.GetTimestamp();
-                Require(!box.disabled, "Short-return benchmark unexpectedly disabled the box.");
-                if (batch >= 0) samples.Add(new {
-                    cpu_ms = (cpu1 - cpu0) / 1e6,
-                    wall_ms = (wall1 - wall0) * 1000.0 / Stopwatch.Frequency,
-                    cpu_ns_per_call = (cpu1 - cpu0) / (double)calls,
-                    wall_ns_per_call = (wall1 - wall0) * 1e9 / Stopwatch.Frequency / calls,
-                    instructions = calls
-                });
-            }
+            }, (cpu, wall) => new {
+                cpu_ms = cpu / 1e6,
+                wall_ms = wall * 1000.0 / Stopwatch.Frequency,
+                cpu_ns_per_call = cpu / (double)calls,
+                wall_ns_per_call = wall * 1e9 / Stopwatch.Frequency / calls,
+                instructions = body.Length * calls
+            });
+            Require(!box.disabled, "Generous-budget benchmark unexpectedly disabled the box.");
             return new {
-                name = "short_return_callbacks", warmup_batches = 3, measured_batches = 9,
-                instructions_per_call = 1, calls_per_batch = calls, budget_us = 2_000_000,
-                samples
+                name, warmup_batches = 3, measured_batches = 9,
+                instructions_per_call = body.Length, calls_per_batch = calls,
+                budget_us = 2_000_000, samples
             };
         }
 
         private static object BenchmarkClockReads(bool cpuClock)
         {
             const int reads = 100_000;
-            var samples = new List<object>();
             long checksum = 0;
-            for (int batch = -3; batch < 9; ++batch)
-            {
-                long wall0 = Stopwatch.GetTimestamp();
-                long cpu0 = CpuMeasurement.ReadNanoseconds();
+            var samples = MeasureBatches(() => {
                 if (cpuClock)
                     for (int i = 0; i < reads; ++i) checksum ^= CpuMeasurement.ReadNanoseconds() + i;
                 else
                     for (int i = 0; i < reads; ++i) checksum ^= Stopwatch.GetTimestamp() + i;
-                long cpu1 = CpuMeasurement.ReadNanoseconds();
-                long wall1 = Stopwatch.GetTimestamp();
-                if (batch >= 0) samples.Add(new {
-                    cpu_ms = (cpu1 - cpu0) / 1e6,
-                    wall_ms = (wall1 - wall0) * 1000.0 / Stopwatch.Frequency,
-                    cpu_ns_per_read = (cpu1 - cpu0) / (double)reads,
-                    wall_ns_per_read = (wall1 - wall0) * 1e9 / Stopwatch.Frequency / reads
-                });
-            }
+            }, (cpu, wall) => new {
+                cpu_ms = cpu / 1e6,
+                wall_ms = wall * 1000.0 / Stopwatch.Frequency,
+                cpu_ns_per_read = cpu / (double)reads,
+                wall_ns_per_read = wall * 1e9 / Stopwatch.Frequency / reads
+            });
             return new {
                 name = cpuClock ? "clock_thread_cpu" : "clock_stopwatch",
                 warmup_batches = 3, measured_batches = 9, reads_per_batch = reads,
@@ -577,8 +540,12 @@ namespace TestCilboxCpuBudget
 #endif
                 if (args.Contains("--benchmark-only"))
                 {
-                    var benchmarks = new[] { Benchmark("finite_nop", false), Benchmark("finite_arithmetic", true),
-                        BenchmarkShortReturns(), BenchmarkClockReads(false), BenchmarkClockReads(true) };
+                    var benchmarks = new[] {
+                        Benchmark("finite_nop", Workload(false), BatchCalls),
+                        Benchmark("finite_arithmetic", Workload(true), BatchCalls),
+                        Benchmark("short_return_callbacks", new byte[] { 0x2a }, 10_000),
+                        BenchmarkClockReads(false), BenchmarkClockReads(true)
+                    };
                     output.WriteLine(JsonSerializer.Serialize(new {
                         mode, scope = "Actual Cilbox in CoreCLR console with Unity stubs; NOT a Unity player.",
                         runtime = RuntimeInformation.FrameworkDescription, architecture = RuntimeInformation.ProcessArchitecture.ToString(),

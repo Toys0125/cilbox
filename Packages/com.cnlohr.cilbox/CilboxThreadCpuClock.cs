@@ -1,7 +1,6 @@
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Runtime.ExceptionServices;
 using System.Threading;
 
 namespace Cilbox
@@ -15,46 +14,25 @@ namespace Cilbox
         bool TryReadNanoseconds(out long nanoseconds);
     }
 
-    // One preparation barrier precedes every interpreter admission, including
-    // worker-thread and nested entries. Publish all terminal outcomes so a
-    // fallback call can never trigger a later calibration burst.
+    // Lazy serializes preparation, caches failures, and rejects recursive entry.
+    // Every interpreter admission waits for it before opening a reader or scope.
     internal sealed class CilboxClockPreparation
     {
-        private readonly object sync = new object();
-        private readonly Action prepare;
-        private int completed;
-        private bool preparing;
-        private ExceptionDispatchInfo failure;
+        private readonly Lazy<bool> prepared;
 
         internal CilboxClockPreparation(Action prepare)
         {
-            this.prepare = prepare ?? throw new ArgumentNullException(nameof(prepare));
+            if (prepare == null) throw new ArgumentNullException(nameof(prepare));
+            prepared = new Lazy<bool>(() =>
+            {
+                prepare();
+                return true;
+            }, LazyThreadSafetyMode.ExecutionAndPublication);
         }
 
         internal void EnsurePrepared()
         {
-            if (Volatile.Read(ref completed) == 0)
-            {
-                lock (sync)
-                {
-                    if (completed == 0)
-                    {
-                        if (preparing)
-                            throw new InvalidOperationException("Cannot enter Cilbox during CPU clock preparation.");
-                        preparing = true;
-                        try { prepare(); }
-                        catch (Exception error) { failure = ExceptionDispatchInfo.Capture(error); }
-                        finally
-                        {
-                            preparing = false;
-                            Volatile.Write(ref completed, 1);
-                        }
-                    }
-                }
-            }
-            // An unexpected preparation error rejects admission consistently;
-            // it must not become an unbounded retry on subsequent calls.
-            failure?.Throw();
+            _ = prepared.Value;
         }
     }
 
@@ -63,6 +41,7 @@ namespace Cilbox
         private static int fallbackWarningReported;
         private static readonly CilboxClockPreparation preparation = new CilboxClockPreparation(PreparePlatformClock);
         private static string windowsPreparationFailure;
+        private static ulong windowsFrequency;
         private const long NanosecondsPerSecond = 1000000000;
         private const long MaximumResolutionNanoseconds = 100000; // 0.1 ms.
 
@@ -101,16 +80,17 @@ namespace Cilbox
                     return;
                 }
 
-                ulong frequency;
-                int status = cilbox_cpu_clock_frequency(out frequency);
-                if (status != 0 || frequency == 0)
+                int status = cilbox_cpu_clock_frequency(out windowsFrequency);
+                if (status != 0 || windowsFrequency == 0)
                     windowsPreparationFailure = "Windows invariant-TSC clock qualification failed ("
                         + status + ") after bounded startup qualification";
             }
-            catch (DllNotFoundException exception) { windowsPreparationFailure = exception.Message; }
-            catch (EntryPointNotFoundException exception) { windowsPreparationFailure = exception.Message; }
-            catch (BadImageFormatException exception) { windowsPreparationFailure = exception.Message; }
-            catch (PlatformNotSupportedException exception) { windowsPreparationFailure = exception.Message; }
+            catch (Exception exception) when (exception is DllNotFoundException
+                || exception is EntryPointNotFoundException || exception is BadImageFormatException
+                || exception is PlatformNotSupportedException)
+            {
+                windowsPreparationFailure = exception.Message;
+            }
         }
 
         internal static ICilboxThreadCpuClock OpenCurrentThread()
@@ -131,19 +111,9 @@ namespace Cilbox
 
                 return OpenStopwatchFallback("no qualified thread CPU clock for this platform/ABI");
             }
-            catch (DllNotFoundException exception)
-            {
-                return OpenStopwatchFallback(exception.Message);
-            }
-            catch (EntryPointNotFoundException exception)
-            {
-                return OpenStopwatchFallback(exception.Message);
-            }
-            catch (BadImageFormatException exception)
-            {
-                return OpenStopwatchFallback(exception.Message);
-            }
-            catch (PlatformNotSupportedException exception)
+            catch (Exception exception) when (exception is DllNotFoundException
+                || exception is EntryPointNotFoundException || exception is BadImageFormatException
+                || exception is PlatformNotSupportedException)
             {
                 return OpenStopwatchFallback(exception.Message);
             }
@@ -189,13 +159,6 @@ namespace Cilbox
             if (windowsPreparationFailure != null)
                 return OpenStopwatchFallback(windowsPreparationFailure);
 
-            // The startup barrier has completed. Reader creation can only query
-            // the published result; this export never initializes or retries.
-            ulong frequency;
-            int status = cilbox_cpu_clock_cached_frequency(out frequency);
-            if (status != 0 || frequency == 0)
-                return OpenStopwatchFallback("Windows CPU clock has no qualified cached frequency (" + status + ")");
-
             IntPtr process = GetCurrentProcess();
             IntPtr handle;
             // A pseudo handle means the thread making the query, so retain a
@@ -204,7 +167,8 @@ namespace Cilbox
                 0, false, 2 /* DUPLICATE_SAME_ACCESS */))
                 return OpenStopwatchFallback("DuplicateHandle failed (" + Marshal.GetLastWin32Error() + ")");
 
-            var clock = new WindowsThreadClock(handle, frequency);
+            // Preparation published this frequency before admitting any execution.
+            var clock = new WindowsThreadClock(handle, windowsFrequency);
             long initial;
             if (!clock.TryReadNanoseconds(out initial))
             {
@@ -332,9 +296,6 @@ namespace Cilbox
 
         [DllImport("CilboxCpuClockWin64", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         private static extern int cilbox_cpu_clock_frequency(out ulong ticksPerSecond);
-
-        [DllImport("CilboxCpuClockWin64", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        private static extern int cilbox_cpu_clock_cached_frequency(out ulong ticksPerSecond);
 
         [DllImport("kernel32.dll", ExactSpelling = true)]
         private static extern IntPtr GetCurrentProcess();

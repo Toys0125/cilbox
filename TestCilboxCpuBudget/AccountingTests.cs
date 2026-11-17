@@ -262,9 +262,8 @@ namespace TestCilboxCpuBudget
                     Exception? observed = null;
                     try { owner.ExecutionBudget.Enter(method); }
                     catch (Exception error) { observed = error; }
-                    Program.Require(observed is InvalidOperationException &&
-                        observed.Message.Contains("Cannot enter Cilbox during CPU clock preparation."),
-                        "Recursive initialization did not reject entry with its preparation diagnostic.");
+                    Program.Require(observed is InvalidOperationException,
+                        "Recursive initialization did not reject entry.");
                     if (attempt == 0) original = observed;
                     else Program.Require(ReferenceEquals(observed, original),
                         "Recursive preparation failure was not cached.");
@@ -322,6 +321,23 @@ namespace TestCilboxCpuBudget
                     "A -> B -> A should charge A exactly 6 ms.");
                 Program.Require(b.ExecutionBudget.CurrentFrameCpuNanoseconds == 4_000_000,
                     "Inclusive B charge should be exactly 4 ms.");
+            });
+
+            run("deterministic_lowered_budget_invalidates_unexpired_gate", () => {
+                using var clock = new ManualClocks();
+                var owner = Program.NewBox(100_000);
+                var budget = owner.ExecutionBudget;
+                var method = Empty(owner);
+                budget.Enter(method);
+                try
+                {
+                    clock.Cpu(6_000_000); // Well inside the original 100 ms gate.
+                    owner.timeoutLengthUs = 5_000;
+                    var error = ExpectTimeout(() => CilboxExecutionBudget.Checkpoint(method, 64), owner);
+                    Program.Require(error.Message.Contains("6000/5000 us"),
+                        "A reduced allowance must apply before the old wall gate expires.");
+                }
+                finally { budget.Exit(false); }
             });
 
             run("deterministic_wait_rebuilds_gate_without_losing_prior_cpu", () => {

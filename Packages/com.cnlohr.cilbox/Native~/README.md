@@ -83,12 +83,14 @@ execution has started are deliberately not part of this policy.
 | Export | Behavior |
 | --- | --- |
 | `cilbox_cpu_clock_frequency(uint64_t*)` | Existing initializer ABI, retained for guarded startup preparation and standalone native probes. Serializes through `InitOnce` and returns the final result after the bounded attempts. |
-| `cilbox_cpu_clock_cached_frequency(uint64_t*)` | Nonblocking lookup only. Never invokes or waits for `InitOnce`, sleeps, or retries. Returns status 6 and zero frequency until the terminal result is published. Managed reader opening uses only this export. |
+| `cilbox_cpu_clock_cached_frequency(uint64_t*)` | Nonblocking lookup for native probes. Never invokes or waits for `InitOnce`, sleeps, or retries. Returns status 6 and zero frequency until the terminal result is published. |
 
 The initializer's caller must exclude all active Cilbox execution while
 preparing the clock. The managed preparation barrier enforces this by completing
-before any activation is admitted. The cached export publishes no intermediate
-candidate and returns a frequency only for successful qualification.
+before any activation is admitted. It stores the qualified frequency in managed
+state, which reader creation reuses without another native lookup. The retained
+cached export publishes no intermediate candidate and returns a frequency only
+for successful qualification.
 
 | Result | Meaning / retry policy |
 | --- | --- |

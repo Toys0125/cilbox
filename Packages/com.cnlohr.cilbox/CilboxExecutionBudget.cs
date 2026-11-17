@@ -10,8 +10,7 @@ namespace Cilbox
 	{
 		internal sealed class ThreadState
 		{
-			// Only the executing thread writes this hot-path counter.
-			internal long Instructions;
+			internal long Instructions; // Written only by the executing thread.
 			internal readonly List<Activation> Active = new List<Activation>();
 			internal readonly List<Activation> Scopes = new List<Activation>();
 		}
@@ -27,13 +26,10 @@ namespace Cilbox
 			internal long SampledWall;
 			internal long LastInstructions;
 			internal long CallCpu;
-			// Only this activation's executing thread writes or reads these caches.
-			// Foreign frame snapshots invalidate them through Budget.version.
-			internal bool GateCanSkip;
+			// Only the executing thread reads/writes these fast-path caches.
 			internal long GateWallStart;
 			internal long GateWallDelay;
 			internal long GateLimitUs;
-			internal int GateVersion;
 		}
 
 		[ThreadStatic] private static ThreadState currentThread;
@@ -52,7 +48,9 @@ namespace Cilbox
 		private long usedNanoseconds;
 		private long instructions;
 		private int depth;
-		private int version;
+		// Any ledger update invalidates the gate. Only the sole active thread
+		// can revalidate its own caches; foreign snapshots leave them invalid.
+		private int gateValid;
 		private bool exhausted;
 		private long exhaustedNanoseconds;
 		private long exhaustedLimitNanoseconds;
@@ -72,8 +70,7 @@ namespace Cilbox
 
 		internal void Enter(CilboxMethod method)
 		{
-			// Every thread passes the same one-time preparation barrier before an
-			// activation exists. Calibration/retries cannot run inside a parent scope.
+			// Calibration and retries finish before any accounting scope exists.
 			ClockPreparation();
 			ThreadState thread = CurrentThreadState;
 			if (thread.Active.Count == 0) thread.Instructions = 0;
@@ -83,10 +80,7 @@ namespace Cilbox
 			Activation entry = null;
 			lock (sync)
 			{
-				BeginUpdateLocked();
-				// Admission includes CPU already consumed by concurrent activations.
-				for (int i = 0; i < active.Count; ++i) SampleLocked(active[i]);
-				LatchLimitLocked();
+				SampleAllLocked();
 				pending = FailureLocked(method, 0);
 				if (pending == null)
 				{
@@ -118,57 +112,28 @@ namespace Cilbox
 					++entry.Depth;
 					++depth;
 				}
-				RefreshGatesLocked();
-				MirrorLocked();
+				PublishLocked();
 			}
 			if (pending != null) throw pending;
 			if (entry.Depth == 1) thread.Active.Add(entry);
 			thread.Scopes.Add(entry);
 		}
 
-		// Used at the 64-instruction checkpoint and immediately after native/shim calls.
-		// Wall time is only an inexpensive upper-bound gate; it never proves a CPU timeout.
 		internal static void Checkpoint(CilboxMethod method, int pc)
 		{
 			Checkpoint(currentThread, method, pc);
 		}
 
-		// InterpretInner already caches this state. Avoid another TLS lookup at
-		// every 64-instruction checkpoint (cost varies substantially by runtime).
+		// InterpretInner caches ThreadState to avoid a TLS lookup every 64 instructions.
 		internal static void Checkpoint(ThreadState thread, CilboxMethod method, int pc)
 		{
-			if (thread == null || thread.Active.Count == 0) return;
-			long now = WallTimestampProvider();
-			for (int i = 0; i < thread.Active.Count; ++i)
-			{
-				Activation entry = thread.Active[i];
-				CilboxExecutionBudget budget = entry.Budget;
-				long elapsed = unchecked(now - entry.GateWallStart);
-				if (entry.GateCanSkip &&
-					entry.GateVersion == Volatile.Read(ref budget.version) &&
-					entry.GateLimitUs == budget.owner.timeoutLengthUs &&
-					elapsed >= 0 && elapsed < entry.GateWallDelay)
-					continue;
-
-				Exception failure;
-				lock (budget.sync)
-				{
-					budget.BeginUpdateLocked();
-					// Sample after locking: a foreign-thread frame snapshot may have
-					// advanced LastCpu while this thread was waiting for the lock.
-					// Include unpublished CPU in synchronous native work on sibling threads.
-					for (int j = 0; j < budget.active.Count; ++j) budget.SampleLocked(budget.active[j]);
-					budget.LatchLimitLocked();
-					budget.RefreshGatesLocked();
-					budget.MirrorLocked();
-					failure = budget.FailureLocked(method, pc);
-				}
-				if (failure != null) throw failure;
-			}
+			if (thread == null) return;
+			Exception failure = SettleThread(thread, method, pc, force: false);
+			if (failure != null) throw failure;
 		}
 
-		// Always removes the matching scope. On exception unwind, enforce=false
-		// records/latches any overrun without replacing the original exception.
+		// On exception unwind, enforce=false records the overrun without replacing
+		// the original exception. The matching scope is removed in either case.
 		internal long Exit(bool enforce)
 		{
 			ThreadState thread = currentThread;
@@ -180,7 +145,6 @@ namespace Cilbox
 
 			Exception pending = null;
 			long elapsed = 0;
-			bool dispose = false;
 			try
 			{
 				pending = SettleThread(thread, entry.Method, 0);
@@ -189,20 +153,17 @@ namespace Cilbox
 			{
 				lock (sync)
 				{
-					BeginUpdateLocked();
-					--entry.Depth;
+					Interlocked.Exchange(ref gateValid, 0);
 					--depth;
-					if (entry.Depth == 0)
+					if (--entry.Depth == 0)
 					{
 						elapsed = entry.CallCpu;
 						active.Remove(entry);
-						dispose = true;
 					}
-					RefreshGatesLocked();
-					MirrorLocked();
+					PublishLocked();
 				}
 				thread.Scopes.RemoveAt(thread.Scopes.Count - 1);
-				if (dispose)
+				if (entry.Depth == 0)
 				{
 					thread.Active.Remove(entry);
 					try { entry.Clock.Dispose(); }
@@ -217,54 +178,69 @@ namespace Cilbox
 			return elapsed;
 		}
 
-		// The bound readers permit snapshots of active worker threads. Each interval
-		// is settled once before the old frame is published and its ledger is reset.
+		// Bound readers settle workers before rotation, so their old-frame CPU
+		// cannot be charged again at the next checkpoint.
 		internal long ResetFrame()
 		{
 			lock (sync)
 			{
-				BeginUpdateLocked();
-				for (int i = 0; i < active.Count; ++i) SampleLocked(active[i]);
-				LatchLimitLocked();
+				SampleAllLocked();
 				long completed = usedNanoseconds;
 				usedNanoseconds = 0;
 				instructions = 0;
-				// An active overrun must survive rotation until its executing scope
-				// observes it. Idle, non-disabled boxes may receive a fresh next frame.
+				// An active overrun survives rotation until its scope observes it.
 				if (depth == 0 && !owner.disabled)
 				{
 					exhausted = false;
 					exhaustedNanoseconds = exhaustedLimitNanoseconds = 0;
 				}
-				RefreshGatesLocked();
-				MirrorLocked();
+				PublishLocked();
 				return completed;
 			}
 		}
 
-		private static Exception SettleThread(ThreadState thread, CilboxMethod method, int pc)
+		private static Exception SettleThread(ThreadState thread, CilboxMethod method, int pc, bool force = true)
 		{
 			Exception pending = null;
-			// One activation per DISTINCT box on this thread: A -> B -> A charges
-			// A once and B once. These are inclusive budgets, not additive CPU totals.
+			long now = force ? 0 : WallTimestampProvider();
+			// One activation per distinct box: A -> B -> A charges A once and B
+			// once. Continue settling every owner even when one has failed.
 			for (int i = 0; i < thread.Active.Count; ++i)
 			{
 				Activation entry = thread.Active[i];
 				CilboxExecutionBudget budget = entry.Budget;
+				long elapsed = unchecked(now - entry.GateWallStart);
+				// Wall time is an inexpensive gate; only a CPU sample proves expiry.
+				if (!force && Volatile.Read(ref budget.gateValid) != 0 &&
+					entry.GateLimitUs == budget.owner.timeoutLengthUs &&
+					elapsed >= 0 && elapsed < entry.GateWallDelay)
+					continue;
+
 				lock (budget.sync)
 				{
-					budget.BeginUpdateLocked();
-					for (int j = 0; j < budget.active.Count; ++j) budget.SampleLocked(budget.active[j]);
-					budget.LatchLimitLocked();
-					budget.RefreshGatesLocked();
-					budget.MirrorLocked();
+					// Sample after locking: a foreign frame snapshot may have
+					// advanced LastCpu while we waited. Include sibling native work.
+					budget.SampleAllLocked();
+					budget.PublishLocked();
 					if (pending == null) pending = budget.FailureLocked(method, pc);
 				}
 			}
 			return pending;
 		}
 
-		// Must be called under this box's lock, including on the frame thread.
+		private void SampleAllLocked()
+		{
+			Interlocked.Exchange(ref gateValid, 0);
+			for (int i = 0; i < active.Count; ++i) SampleLocked(active[i]);
+			long limit = BudgetNanoseconds(owner.timeoutLengthUs);
+			if (!exhausted && (limit == 0 || usedNanoseconds > limit))
+			{
+				exhaustedNanoseconds = usedNanoseconds;
+				exhaustedLimitNanoseconds = limit;
+				exhausted = true;
+			}
+		}
+
 		private void SampleLocked(Activation entry)
 		{
 			if (clockFailure != null) return;
@@ -288,19 +264,8 @@ namespace Cilbox
 			}
 			catch (Exception error)
 			{
-				// Never switch from an established CPU-clock origin to wall time.
+				// Never switch an established CPU-clock origin to wall time.
 				clockFailure = "Cilbox execution clock failed (" + entry.Clock.Name + "): " + error.Message;
-			}
-		}
-
-		private void LatchLimitLocked()
-		{
-			long limit = BudgetNanoseconds(owner.timeoutLengthUs);
-			if (!exhausted && (limit == 0 || usedNanoseconds > limit))
-			{
-				exhaustedNanoseconds = usedNanoseconds;
-				exhaustedLimitNanoseconds = limit;
-				exhausted = true;
 			}
 		}
 
@@ -308,70 +273,48 @@ namespace Cilbox
 		{
 			if (clockFailure != null) return new InvalidOperationException(clockFailure);
 			if (!exhausted) return null;
-			CilboxMethod attributedMethod = method;
-			int attributedPc = pc;
-			if (method == null || method.parentClass == null || !ReferenceEquals(method.parentClass.box, owner))
+			if (method?.parentClass == null || !ReferenceEquals(method.parentClass.box, owner))
 			{
-				attributedMethod = active.Count == 0 ? null : active[0].Method;
-				attributedPc = 0; // The current instruction belongs to another box.
+				method = active.Count == 0 ? null : active[0].Method;
+				pc = 0; // The current instruction belongs to another box.
 			}
-			return new CilboxCpuBudgetTimeoutException(owner, attributedMethod, attributedPc,
+			return new CilboxCpuBudgetTimeoutException(owner, method, pc,
 				exhaustedNanoseconds, exhaustedLimitNanoseconds, clockDescription);
 		}
 
-		private void RefreshGatesLocked()
+		private void PublishLocked()
 		{
-			long limitUs = owner.timeoutLengthUs;
-			long limit = BudgetNanoseconds(limitUs);
-			long remaining = usedNanoseconds >= limit ? 0 : limit - usedNanoseconds;
-			// A small conservative margin accommodates ordinary relative clock-rate
-			// and rounding error. Unsupported clocks are diagnosed by their provider.
-			long conservative = remaining - remaining / 100 - Math.Min(remaining, 2000);
-			if (conservative < 0) conservative = 0;
-			double delayTicks = Math.Floor(conservative * (WallFrequency / 1_000_000_000.0));
-			long delay = delayTicks >= long.MaxValue ? long.MaxValue : delayTicks <= 0 ? 0 : (long)delayTicks;
-			int publishedVersion = unchecked((version | 1) + 1);
-			for (int i = 0; i < active.Count; ++i)
+			if (!exhausted && clockFailure == null && active.Count == 1 &&
+				ReferenceEquals(active[0].Thread, currentThread))
 			{
-				Activation entry = active[i];
-				// A foreign CPU snapshot changes the authoritative baseline, but must
-				// not mutate another thread's hot-path cache. Its version will mismatch.
-				if (!ReferenceEquals(entry.Thread, currentThread)) continue;
+				Activation entry = active[0];
+				long limitUs = owner.timeoutLengthUs;
+				long remaining = Math.Max(0, BudgetNanoseconds(limitUs) - usedNanoseconds);
+				// Leave room for ordinary relative clock-rate and rounding error.
+				long conservative = Math.Max(0, remaining - remaining / 100 - Math.Min(remaining, 2000));
+				double delay = Math.Floor(conservative * (WallFrequency / 1_000_000_000.0));
 				entry.GateWallStart = entry.SampledWall;
-				entry.GateWallDelay = delay;
+				entry.GateWallDelay = delay >= long.MaxValue ? long.MaxValue : (long)delay;
 				entry.GateLimitUs = limitUs;
-				entry.GateCanSkip = !exhausted && clockFailure == null && active.Count == 1;
-				entry.GateVersion = publishedVersion;
+				Volatile.Write(ref gateValid, 1);
 			}
-			Volatile.Write(ref version, publishedVersion);
-		}
 
-		private void BeginUpdateLocked()
-		{
-			// Invalidate thread-owned gate caches before changing the ledger. The
-			// full fence also orders subsequent payload writes after this odd marker.
-			// Publish the next even version only after the update is complete.
-			Interlocked.Exchange(ref version, unchecked((version + 1) | 1));
+			owner.interpreterAccountingDepth = (uint)depth;
+			owner.interpreterAccountingCumulitiveTicks = usedNanoseconds;
+			owner.interpreterInstructionsCount = instructions;
+			owner.interpreterTicksInUs = 1000; // Compatibility diagnostics use nanoseconds.
+			owner.interpreterAccountingDropDead = 0; // No shared absolute CPU deadline exists.
 		}
 
 		private void ObserveClockLocked(ICilboxThreadCpuClock clock)
 		{
 			if (clock.IsCpuTime) cpuClockDescription = clock.Name;
 			else wallClockDescription = clock.Name;
-			// Retain a mixed-mode diagnostic across frames: an earlier frame report
-			// must not be relabeled pure CPU after a transient fallback recovers.
+			// Keep mixed-mode history across frames so previous fallback charges
+			// cannot later be described as pure CPU time.
 			clockDescription = cpuClockDescription != null && wallClockDescription != null
 				? "Mixed execution clocks since initialization: " + cpuClockDescription + "; " + wallClockDescription
 				: cpuClockDescription ?? wallClockDescription;
-		}
-
-		private void MirrorLocked()
-		{
-			owner.interpreterAccountingDepth = (uint)depth;
-			owner.interpreterAccountingCumulitiveTicks = usedNanoseconds;
-			owner.interpreterInstructionsCount = instructions;
-			owner.interpreterTicksInUs = 1000; // Compatibility diagnostics now use nanoseconds.
-			owner.interpreterAccountingDropDead = 0; // No shared absolute thread-CPU deadline exists.
 		}
 
 		private static long BudgetNanoseconds(long microseconds)
