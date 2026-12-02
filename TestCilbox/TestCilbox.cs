@@ -1024,9 +1024,57 @@ namespace TestCilbox
 					Validator.Set(key, box.CheckTimeout(times[i] * second).ToString());
 					Validator.Validate(key, expected[i].ToString());
 				}
-				Validator.Set(name + " forgiven accounting", box.interpreterAccountingCumulitiveTicks.ToString());
-				Validator.Validate(name + " forgiven accounting", "0");
+				Validator.Set(name + " preserved profiling", box.interpreterAccountingCumulitiveTicks.ToString());
+				Validator.Validate(name + " preserved profiling", second.ToString());
 			}
+
+			// Simulate a long call without sleeping, including two forgiven budgets.
+			var measured = new CilboxTester();
+			measured.InterpreterEntry(null);
+			long now = System.Diagnostics.Stopwatch.GetTimestamp();
+			typeof(Cilbox.Cilbox).GetField("interpreterExecutionStart", BindingFlags.Instance | BindingFlags.NonPublic)
+				.SetValue(measured, now - 3 * second);
+			for( int reset = 0; reset < 2; reset++ )
+			{
+				measured.interpreterAccountingDropDead = now - 1;
+				measured.CheckTimeout(now);
+			}
+			measured.interpreterAccountingDropDead = now - 1;
+			Validator.Set("Measured third strike", measured.CheckTimeout(now).ToString());
+			Validator.Validate("Measured third strike", "True");
+			string details = measured.TimeoutDetails(now);
+			Validator.Set("Timeout reset diagnostics", details.Contains("resets: 2").ToString());
+			Validator.Validate("Timeout reset diagnostics", "True");
+			Validator.Set("Worst duration diagnostics", details.Contains("worst time spent: " + measured.worstUsSpent + " us").ToString());
+			Validator.Validate("Worst duration diagnostics", "True");
+			measured.InterpreterExit();
+			Validator.Set("Profiling includes forgiven time", (measured.interpreterAccountingCumulitiveTicks >= 3 * second).ToString());
+			Validator.Validate("Profiling includes forgiven time", "True");
+			Validator.Set("Worst duration includes forgiven time", (measured.worstUsSpent >= 3 * second / measured.interpreterTicksInUs).ToString());
+			Validator.Validate("Worst duration includes forgiven time", "True");
+			long firstCallTicks = measured.interpreterAccountingCumulitiveTicks;
+			measured.InterpreterEntry(null);
+			typeof(Cilbox.Cilbox).GetField("interpreterExecutionStart", BindingFlags.Instance | BindingFlags.NonPublic)
+				.SetValue(measured, System.Diagnostics.Stopwatch.GetTimestamp() - second);
+			measured.interpreterAccountingDropDead = long.MaxValue;
+			measured.InterpreterEntry(null);
+			measured.InterpreterExit();
+			Validator.Set("Nested exit preserves outer accounting", measured.interpreterAccountingCumulitiveTicks.ToString());
+			Validator.Validate("Nested exit preserves outer accounting", firstCallTicks.ToString());
+			measured.InterpreterExit();
+			Validator.Set("Profiling accumulates calls", (measured.interpreterAccountingCumulitiveTicks >= firstCallTicks + second).ToString());
+			Validator.Validate("Profiling accumulates calls", "True");
+			long frameTicks = measured.interpreterAccountingCumulitiveTicks;
+			long worstUs = measured.worstUsSpent;
+			typeof(Cilbox.Cilbox).GetMethod("Update", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(measured, null);
+			Validator.Set("Frame includes forgiven time", measured.usSpentLastFrame.ToString());
+			Validator.Validate("Frame includes forgiven time", (frameTicks / measured.interpreterTicksInUs).ToString());
+			Validator.Set("Frame accounting cleared", measured.interpreterAccountingCumulitiveTicks.ToString());
+			Validator.Validate("Frame accounting cleared", "0");
+			Validator.Set("Reset count survives frame", measured.timeoutResetCount.ToString());
+			Validator.Validate("Reset count survives frame", "2");
+			Validator.Set("Worst duration survives frame", measured.worstUsSpent.ToString());
+			Validator.Validate("Worst duration survives frame", worstUs.ToString());
 
 			// Exercise both real timeout paths with a tiny method: 64 nops, then ret.
 			foreach( bool nested in new[] { false, true } )
@@ -1045,7 +1093,7 @@ namespace TestCilbox
 				for( int strike = 1; strike <= 3; strike++ )
 				{
 					// Simulate a stall without sleeping or relying on machine speed.
-					box.interpreterAccountingCumulitiveTicks = box.timeoutLengthUs * box.interpreterTicksInUs + second;
+					box.timeoutBudgetTicks = box.timeoutLengthUs * box.interpreterTicksInUs + second;
 					bool timedOut = false;
 					try
 					{
@@ -1053,7 +1101,13 @@ namespace TestCilbox
 						try { method.Interpret(proxy, Array.Empty<object>()); }
 						finally { if( nested ) box.InterpreterExit(); }
 					}
-					catch( CilboxException ) { timedOut = true; }
+					catch( CilboxException e )
+					{
+						timedOut = true;
+						Validator.Set("Timeout path diagnostics " + nested,
+							(e.Message.Contains("resets: 2") && e.Message.Contains("worst time spent:")).ToString());
+						Validator.Validate("Timeout path diagnostics " + nested, "True");
+					}
 					string key = $"{(nested ? "Nested" : "Opcode")} timeout strike {strike}";
 					Validator.Set(key, timedOut.ToString());
 					Validator.Validate(key, (strike == 3).ToString());

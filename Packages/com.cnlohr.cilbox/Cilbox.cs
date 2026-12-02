@@ -250,9 +250,8 @@ namespace Cilbox
 						long now = System.Diagnostics.Stopwatch.GetTimestamp();
 						if( box.CheckTimeout(now) )
 						{
-							box.interpreterAccountingCumulitiveTicks = now + box.timeoutLengthUs * box.interpreterTicksInUs - box.interpreterAccountingDropDead;
 							cont = false;
-							throw new CilboxInterpreterTimeoutException( "Script time resources overutilized (Timeout Us: " + box.interpreterAccountingCumulitiveTicks / box.interpreterTicksInUs + "/" + box.timeoutLengthUs + " )", parentClass.className, methodName, pc);
+							throw new CilboxInterpreterTimeoutException( box.TimeoutDetails(now), parentClass.className, methodName, pc);
 						}
 					}
 
@@ -2273,6 +2272,12 @@ spiperf.End();
 		[HideInInspector] public long interpreterAccountingCumulitiveTicks = 0;
 		[HideInInspector] public long interpreterInstructionsCount = 0;
 		[HideInInspector] public long interpreterTicksInUs = System.Diagnostics.Stopwatch.Frequency / 1000000;
+		// Timeout forgiveness must never reset the measured frame or call duration.
+		internal long timeoutBudgetTicks = 0;
+		private long interpreterExecutionStart;
+		private long worstExecutionTicks;
+		public long timeoutResetCount { get; private set; }
+		public long worstUsSpent => worstExecutionTicks / interpreterTicksInUs;
 		private long previousTimeoutTimestamp = long.MinValue;
 		private long lastTimeoutTimestamp = long.MinValue;
 
@@ -2572,6 +2577,13 @@ spiperf.End();
 			return null;
 		}
 
+		internal string TimeoutDetails( long now )
+		{
+			if( interpreterAccountingDepth > 0 )
+				worstExecutionTicks = Math.Max(worstExecutionTicks, now - interpreterExecutionStart);
+			return $"Script time resources overutilized (Timeout Us: {(now + timeoutLengthUs * interpreterTicksInUs - interpreterAccountingDropDead) / interpreterTicksInUs}/{timeoutLengthUs}; resets: {timeoutResetCount}; worst time spent: {worstUsSpent} us)";
+		}
+
 		internal bool CheckTimeout( long now )
 		{
 			if( now <= interpreterAccountingDropDead ) return false;
@@ -2583,8 +2595,9 @@ spiperf.End();
 			lastTimeoutTimestamp = now;
 			if( timedOut ) return true;
 
-			// Forgive the elapsed wall time and give this invocation a fresh budget.
-			interpreterAccountingCumulitiveTicks = 0;
+			// Reset only the timeout budget; measured execution continues uninterrupted.
+			timeoutResetCount++;
+			timeoutBudgetTicks = 0;
 			interpreterAccountingDropDead = now + timeoutLengthUs * interpreterTicksInUs;
 			return false;
 		}
@@ -2607,7 +2620,8 @@ spiperf.End();
 					return false;
 				}
 				interpreterInstructionsCount = 0;
-				interpreterAccountingDropDead = now + timeoutLengthUs * interpreterTicksInUs - interpreterAccountingCumulitiveTicks;
+				interpreterExecutionStart = now;
+				interpreterAccountingDropDead = now + timeoutLengthUs * interpreterTicksInUs - timeoutBudgetTicks;
 				Monitor.Exit( this );
 				return true;
 			}
@@ -2621,10 +2635,9 @@ spiperf.End();
 			{
 				if( CheckTimeout(now) )
 				{
-					interpreterAccountingCumulitiveTicks = now + timeoutLengthUs * interpreterTicksInUs - interpreterAccountingDropDead;
 					--interpreterAccountingDepth;
 					Monitor.Exit( this );
-					throw new CilboxException( $"Function {m.parentClass.className} {m.fullSignature} timed out." );
+					throw new CilboxException( $"Function {m.parentClass.className} {m.fullSignature} timed out. {TimeoutDetails(now)}" );
 				}
 
 				// Otherwise we are recursively being called. All is well.
@@ -2639,14 +2652,16 @@ spiperf.End();
 			if( --interpreterAccountingDepth == 0 )
 			{
 				long now = System.Diagnostics.Stopwatch.GetTimestamp();
-				long elapsed = now + timeoutLengthUs * interpreterTicksInUs - interpreterAccountingDropDead - interpreterAccountingCumulitiveTicks;
-				interpreterAccountingCumulitiveTicks = now + timeoutLengthUs * interpreterTicksInUs - interpreterAccountingDropDead;
+				long elapsed = now - interpreterExecutionStart;
+				interpreterAccountingCumulitiveTicks += elapsed;
+				worstExecutionTicks = Math.Max(worstExecutionTicks, elapsed);
+				timeoutBudgetTicks = now + timeoutLengthUs * interpreterTicksInUs - interpreterAccountingDropDead;
 
 				// For profiling
 				if( showFunctionProfiling )
 				{
 					Monitor.Exit( this );
-					Debug.Log( $"{interpreterInstructionsCount} in {elapsed/10}us or {interpreterInstructionsCount*10.0/(double)elapsed}MHz" );
+					Debug.Log( $"{interpreterInstructionsCount} in {elapsed/interpreterTicksInUs}us or {interpreterInstructionsCount*(double)interpreterTicksInUs/(double)elapsed}MHz" );
 					return;
 				}
 			}
@@ -2655,6 +2670,7 @@ spiperf.End();
 
 		void Update()
 		{
+			Interlocked.Exchange( ref timeoutBudgetTicks, 0 );
 			usSpentLastFrame = Interlocked.Exchange( ref interpreterAccountingCumulitiveTicks, 0 ) / interpreterTicksInUs;
 		}
 
